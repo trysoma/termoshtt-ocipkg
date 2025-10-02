@@ -67,21 +67,34 @@ impl StoredAuth {
 
     /// Get token based on WWW-Authentication header
     pub fn challenge(&self, challenge: &AuthChallenge) -> Result<String> {
-        let token_url = Url::parse(&challenge.url)?;
-        let domain = token_url
-            .domain()
-            .with_context(|| format!("www-authenticate header returns invalid URL: {token_url}"))?;
+        match challenge {
+            AuthChallenge::Bearer(BearerChallenge { url, service, scope }) => {
+                let token_url = Url::parse(url)?;
+                let domain = token_url
+                    .domain()
+                    .with_context(|| format!("www-authenticate header returns invalid URL: {token_url}"))?;
+    
+                let mut req = ureq::get(token_url.as_str()).set("Accept", "application/json");
+                if let Some(auth) = self.auths.get(domain) {
+                    req = req.set("Authorization", &format!("Basic {}", auth.auth))
+                }
+                req = req.query("scope", scope).query("service", service);
+                let res = req.call()?;
+                let token = res.into_json::<Token>()?;
+                Ok(format!("Bearer {}", token.token))
+            }
+            AuthChallenge::Basic(BasicChallenge { url }) => {
+                let token_url = Url::parse(url)?;
+                let domain = token_url.domain()
+                    .with_context(|| format!("www-authenticate header returns invalid URL: {token_url}"))?;
 
-        let mut req = ureq::get(token_url.as_str()).set("Accept", "application/json");
-        if let Some(auth) = self.auths.get(domain) {
-            req = req.set("Authorization", &format!("Basic {}", auth.auth))
+                if let Some(auth) = self.auths.get(domain) {
+                    Ok(format!("Basic {}", auth.auth))
+                } else {
+                    bail!("No credentials found for {}", domain)
+                }
+            }
         }
-        req = req
-            .query("scope", &challenge.scope)
-            .query("service", &challenge.service);
-        let res = req.call()?;
-        let token = res.into_json::<Token>()?;
-        Ok(token.token)
     }
 
     pub fn append(&mut self, other: Self) {
@@ -172,10 +185,21 @@ fn podman_auth_path() -> Result<PathBuf> {
 /// });
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuthChallenge {
+pub struct BearerChallenge {
     pub url: String,
     pub service: String,
     pub scope: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BasicChallenge {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthChallenge {
+    Bearer(BearerChallenge),
+    Basic(BasicChallenge),
 }
 
 impl TryFrom<ureq::Error> for AuthChallenge {
@@ -198,29 +222,46 @@ impl TryFrom<ureq::Error> for AuthChallenge {
 impl AuthChallenge {
     pub fn from_header(header: &str) -> Result<Self> {
         let err = || anyhow!("Unsupported WWW-Authenticate header: {}", header);
-        let (ty, realm) = header.split_once(' ').ok_or_else(err)?;
-        if ty != "Bearer" {
-            return Err(err());
-        }
+        let (ty, rest) = header.split_once(' ').ok_or_else(err)?;
 
-        let mut url = None;
-        let mut service = None;
-        let mut scope = None;
-        for param in realm.split(',') {
-            let (key, value) = param.split_once('=').ok_or_else(err)?;
-            let value = value.trim_matches('"').to_string();
-            match key {
-                "realm" => url = Some(value),
-                "service" => service = Some(value),
-                "scope" => scope = Some(value),
-                _ => continue,
+        match ty {
+            "Bearer" => {
+                let mut url = None;
+                let mut service = None;
+                let mut scope = None;
+                for param in rest.split(',') {
+                    let (key, value) = param.split_once('=').ok_or_else(err)?;
+                    let value = value.trim_matches('"').to_string();
+                    match key.trim() {
+                        "realm" => url = Some(value),
+                        "service" => service = Some(value),
+                        "scope" => scope = Some(value),
+                        _ => {}
+                    }
+                }
+                Ok(AuthChallenge::Bearer(BearerChallenge {
+                    url: url.ok_or_else(err)?,
+                    service: service.ok_or_else(err)?,
+                    scope: scope.ok_or_else(err)?,
+                }))
             }
+            "Basic" => {
+                let mut realm = None;
+                for param in rest.split(',') {
+                    if let Some((k, v)) = param.split_once('=') {
+                        let v = v.trim_matches('"').to_string();
+                        match k.trim() {
+                            "realm" => realm = Some(v),
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(AuthChallenge::Basic(BasicChallenge {
+                    url: realm.ok_or_else(err)?,
+                }))
+            }
+            _ => Err(err()),
         }
-        Ok(Self {
-            url: url.ok_or_else(err)?,
-            service: service.ok_or_else(err)?,
-            scope: scope.ok_or_else(err)?,
-        })
     }
 }
 

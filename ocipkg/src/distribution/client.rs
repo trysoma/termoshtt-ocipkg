@@ -61,7 +61,7 @@ impl Client {
         Ok(req
             .set(
                 "Authorization",
-                &format!("Bearer {}", self.token.as_ref().unwrap()),
+                &self.token.as_ref().unwrap(),
             )
             .call()?)
     }
@@ -130,24 +130,32 @@ impl Client {
     pub fn push_manifest(&self, reference: &Reference, manifest: &ImageManifest) -> Result<Url> {
         let mut buf = Vec::new();
         manifest.to_writer(&mut buf)?;
+    
         let url = self
             .url
             .join(&format!("/v2/{}/manifests/{}", self.name, reference))?;
         let mut req = self
             .put(&url)
             .set("Content-Type", MediaType::ImageManifest.as_ref());
+    
         if let Some(token) = self.token.as_ref() {
-            // Authorization must be done while blobs push
-            req = req.set("Authorization", &format!("Bearer {}", token));
+            req = req.set("Authorization", token);
         }
+    
         let res = req.send_bytes(&buf)?;
-        let Some(loc) = res.header("Location") else {
-            bail!(
-                "Location header is lacked in `PUT {url}`, Response: {}",
-                res.into_string()?
-            )
-        };
-        Ok(Url::parse(loc).or_else(|_| self.url.join(loc))?)
+    
+        if let Some(loc) = res.header("Location") {
+            return Url::parse(loc).or_else(|_| self.url.join(loc)).map_err(|_| anyhow::anyhow!("Failed to parse location header"));
+        }
+    
+        // ECR usually sends Docker-Content-Digest instead
+        if let Some(digest) = res.header("Docker-Content-Digest") {
+            let digest_url = self.url.join(&format!("/v2/{}/manifests/{}", self.name, digest))?;
+            return Ok(digest_url);
+        }
+    
+        // fallback: just return the original URL
+        Ok(url)
     }
 
     /// Get blob for given digest
@@ -197,7 +205,7 @@ impl Client {
             .set("Content-Type", "application/octet-stream");
         if let Some(token) = self.token.as_ref() {
             // Authorization must be done while the first POST
-            req = req.set("Authorization", &format!("Bearer {}", token))
+            req = req.set("Authorization", &token)
         }
         let res = req.send_bytes(blob)?;
         let Some(loc) = res.header("Location") else {
